@@ -1,0 +1,181 @@
+python
+
+import json
+import threading
+import time
+import requests
+import websocket
+
+TOKEN = "PASTE_YOUR_ALT_TOKEN_HERE"
+
+# Add as many servers/channels as you want inside this list
+RULES = [
+    {
+        "server_id": "PASTE_FIRST_SERVER_ID_HERE",
+        "channel_keyword": "murder-mystery-2",
+        "webhook_url": "PASTE_FIRST_WEBHOOK_URL_HERE"
+    },
+    {
+        "server_id": "PASTE_SECOND_SERVER_ID_HERE",
+        "channel_keyword": "paste-second-channel-keyword-here",
+        "webhook_url": "PASTE_SECOND_WEBHOOK_URL_HERE"
+    }
+]
+
+tracked_channels = {}
+
+def send_heartbeat(ws, interval):
+    while True:
+        time.sleep(interval)
+        try:
+            ws.send(json.dumps({"op": 1, "d": None}))
+        except Exception:
+            break
+
+def get_avatar_url(author, guild_id, member=None):
+    user_id = str(author.get("id") or "").strip()
+    member_avatar = str(member.get("avatar") or "").strip() if isinstance(member, dict) else ""
+    user_avatar = str(author.get("avatar") or "").strip()
+
+    domain = "https://" + "cdn." + "discordapp.com"
+    if member_avatar and member_avatar != "None":
+        ext = "gif" if member_avatar.startswith("a_") else "png"
+        return f"{domain}/guilds/{guild_id}/users/{user_id}/avatars/{member_avatar}.{ext}"
+    
+    if user_avatar and user_avatar != "None":
+        ext = "gif" if user_avatar.startswith("a_") else "png"
+        return f"{domain}/avatars/{user_id}/{user_avatar}.{ext}"
+    
+    return None
+
+def clean_username(name):
+    if not name:
+        return "Unknown User"
+    for word in ["discord", "clyde", "Discord", "Clyde", "DISCORD", "CLYDE"]:
+        name = name.replace(word, "User")
+    return name[:80]
+
+def split_message(text, footer, limit=1950):
+    if len(text) + len(footer) <= 2000:
+        return [text + footer]
+
+    chunks = []
+    while text:
+        if len(text) <= limit:
+            chunks.append(text)
+            break
+        split_at = text.rfind("\n", 0, limit)
+        if split_at == -1:
+            split_at = text.rfind(" ", 0, limit)
+        if split_at == -1:
+            split_at = limit
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip()
+
+    if len(chunks[-1]) + len(footer) <= 2000:
+        chunks[-1] += footer
+    else:
+        chunks.append(footer.strip())
+    return chunks
+
+def match_rule(guild_id, channel_name):
+    for rule in RULES:
+        if rule["server_id"].strip() == str(guild_id):
+            if rule["channel_keyword"].lower() in channel_name.lower():
+                return rule
+    return None
+
+def on_message(ws, message):
+    data = json.loads(message)
+    event = data.get("t")
+    payload = data.get("d")
+
+    if data.get("op") == 10:
+        interval = payload["heartbeat_interval"] / 1000
+        threading.Thread(target=send_heartbeat, args=(ws, interval), daemon=True).start()
+        ws.send(json.dumps({
+            "op": 2,
+            "d": {
+                "token": TOKEN,
+                "properties": {"$os": "windows", "$browser": "chrome", "$device": "pc"}
+            }
+        }))
+
+    elif event == "READY":
+        for guild in payload.get("guilds", []):
+            g_id = guild.get("id")
+            for ch in guild.get("channels", []):
+                rule = match_rule(g_id, ch.get("name", ""))
+                if rule:
+                    tracked_channels[ch["id"]] = rule
+        print(f"Connected! Tracking {len(tracked_channels)} matching channel(s) across {len(RULES)} server rule(s).")
+
+    elif event == "CHANNEL_CREATE":
+        g_id = payload.get("guild_id")
+        rule = match_rule(g_id, payload.get("name", ""))
+        if rule:
+            tracked_channels[payload["id"]] = rule
+            print(f"New matching channel detected and added ({payload.get('name')})!")
+
+    elif event == "CHANNEL_UPDATE":
+        g_id = payload.get("guild_id")
+        ch_id = payload.get("id")
+        rule = match_rule(g_id, payload.get("name", ""))
+        if rule:
+            tracked_channels[ch_id] = rule
+        else:
+            tracked_channels.pop(ch_id, None)
+
+    elif event == "CHANNEL_DELETE":
+        tracked_channels.pop(payload.get("id"), None)
+
+    elif event == "MESSAGE_CREATE":
+        ch_id = payload.get("channel_id")
+        if ch_id in tracked_channels and payload.get("content"):
+            rule = tracked_channels[ch_id]
+            guild_id = str(payload.get("guild_id") or rule["server_id"]).strip()
+
+            author_data = payload["author"]
+            member_data = payload.get("member")
+            raw_name = (member_data.get("nick") if isinstance(member_data, dict) else None) or author_data.get("global_name") or author_data.get("username")
+            author_name = clean_username(raw_name)
+            avatar_url = get_avatar_url(author_data, guild_id, member_data)
+
+            jump_url = f"https://discord.com{guild_id}/{ch_id}/{payload.get('id')}"
+            footer = f"\n-# [original]({jump_url})"
+            message_parts = split_message(payload["content"], footer)
+
+            webhook_url = rule["webhook_url"].strip()
+            for part in message_parts:
+                webhook_data = {
+                    "username": author_name,
+                    "content": part
+                }
+                if avatar_url:
+                    webhook_data["avatar_url"] = avatar_url
+
+                res = requests.post(webhook_url, json=webhook_data)
+
+                if res.status_code == 400 and "avatar_url" in res.text:
+                    webhook_data.pop("avatar_url", None)
+                    res = requests.post(webhook_url, json=webhook_data)
+
+                if res.status_code not in (200, 204):
+                    print(f"Failed ({res.status_code}): {res.text}")
+                time.sleep(0.3)
+
+            print(f"Sent message from {author_name} ({len(message_parts)} part(s))")
+
+def on_error(ws, error):
+    print("Connection Error:", error)
+
+def on_close(ws, close_status_code, close_msg):
+    print("Disconnected:", close_status_code, close_msg)
+
+ws = websocket.WebSocketApp(
+    "wss://gateway.discord.gg/?v=10&encoding=json",
+    on_message=on_message,
+    on_error=on_error,
+    on_close=on_close
+)
+ws.run_forever()
